@@ -1,0 +1,829 @@
+以下、LightGBMベースの為替変動予測アプリケーションの詳細設計仕様書を作成します。
+
+***
+
+# 為替変動予測システム 詳細設計仕様書
+
+## 1. システム概要
+
+### 1.1 目的
+リアルタイムの市場データとマクロ経済指標を自動収集し、LightGBMモデルで為替レート（複数通貨ペア対応）の短期～中期変動を予測するエンド・ツー・エンドの機械学習システム。[1][2]
+
+### 1.2 主要機能
+- 複数ソースからのリアルタイム・履歴データ自動取得
+- 時系列特徴量エンジニアリング（テクニカル・マクロ・センチメント）
+- LightGBMモデルの自動学習・バージョン管理・A/Bテスト
+- RESTful API経由の予測提供
+- Webダッシュボードでのリアルタイムモニタリング
+- CI/CDパイプラインによる継続的デプロイメント
+
+### 1.3 アーキテクチャパターン
+マイクロサービス・アーキテクチャを採用し、各コンポーネントをDockerコンテナ化してKubernetes（または単一サーバーならDocker Compose）でオーケストレーション。[2][3][4]
+
+***
+
+## 2. システムアーキテクチャ
+
+### 2.1 全体構成図
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     外部データソース層                           │
+│  OANDA API | Alpha Vantage | Yahoo Finance | FXStreet | Twitter  │
+└──────────────────────┬──────────────────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────────────────┐
+│               データ取得・ストレージ層                           │
+│  ┌─────────┐  ┌──────────┐  ┌─────────┐  ┌───────────┐        │
+│  │Data     │→ │TimeSeries│→ │Feature  │→ │Object     │        │
+│  │Ingestion│  │DB        │  │Store    │  │Storage    │        │
+│  │Service  │  │(Postgre) │  │(Redis)  │  │(MinIO/S3) │        │
+│  └─────────┘  └──────────┘  └─────────┘  └───────────┘        │
+└──────────────────────┬──────────────────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────────────────┐
+│            特徴量エンジニアリング層                              │
+│  ┌─────────────┐  ┌──────────────┐  ┌───────────────┐         │
+│  │Technical    │  │Macro Economic│  │Sentiment      │         │
+│  │Indicator    │  │Feature       │  │Analysis       │         │
+│  │Pipeline     │  │Pipeline      │  │Pipeline       │         │
+│  └─────────────┘  └──────────────┘  └───────────────┘         │
+└──────────────────────┬──────────────────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────────────────┐
+│                  モデル学習・管理層                              │
+│  ┌─────────────┐  ┌──────────────┐  ┌───────────────┐         │
+│  │Training     │→ │Model Registry│→ │A/B Test       │         │
+│  │Pipeline     │  │(MLflow)      │  │Framework      │         │
+│  │(Airflow)    │  │              │  │               │         │
+│  └─────────────┘  └──────────────┘  └───────────────┘         │
+└──────────────────────┬──────────────────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────────────────┐
+│                    予測エンジン層                                │
+│  ┌─────────────┐  ┌──────────────┐  ┌───────────────┐         │
+│  │Real-time    │  │Batch         │  │Prediction     │         │
+│  │Prediction   │  │Prediction    │  │Cache          │         │
+│  │Service      │  │Service       │  │(Redis)        │         │
+│  └─────────────┘  └──────────────┘  └───────────────┘         │
+└──────────────────────┬──────────────────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────────────────┐
+│                    API・UI層                                     │
+│  ┌─────────────┐  ┌──────────────┐  ┌───────────────┐         │
+│  │FastAPI      │  │Streamlit     │  │WebSocket      │         │
+│  │REST API     │  │Dashboard     │  │(Real-time)    │         │
+│  └─────────────┘  └──────────────┘  └───────────────┘         │
+└──────────────────────┬──────────────────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────────────────┐
+│              オーケストレーション・監視層                        │
+│  Apache Airflow | Prometheus | Grafana | ELK Stack             │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+***
+
+## 3. 技術スタック
+
+### 3.1 コア技術
+| 層 | 技術 | 用途 |
+|---|---|---|
+| **言語** | Python 3.11+ | 全サービス実装 |
+| **ML Framework** | LightGBM 4.x | 予測モデル |
+| **Feature Store** | Redis + PostgreSQL | オンライン/オフライン特徴量 [5][6] |
+| **Model Registry** | MLflow 2.x | モデルバージョン管理 [7][8] |
+| **Orchestration** | Apache Airflow 2.x | ワークフロー管理 [2] |
+| **DB** | PostgreSQL 15 | 時系列データ保存 [2] |
+| **Cache** | Redis 7.x | 高速データアクセス |
+| **Object Storage** | MinIO (S3互換) | モデル・ログ保存 [2] |
+| **API Framework** | FastAPI 0.1xx | REST API提供 |
+| **Dashboard** | Streamlit 1.x | リアルタイム可視化 [2] |
+| **Container** | Docker + Docker Compose | コンテナ化 [2][3] |
+| **Monitoring** | Prometheus + Grafana | メトリクス監視 |
+
+### 3.2 外部データAPI
+| プロバイダー | データ種別 | 更新頻度 |
+|---|---|---|
+| **OANDA API** [9][10] | リアルタイム為替レート、履歴データ | ティック単位 |
+| **Alpha Vantage** [2][10] | 為替・株式、テクニカル指標 | 1分/5分/日次 |
+| **Yahoo Finance API** [1] | OHLCV、クロス通貨ペア | 1分/日次 |
+| **FXStreet/Trading Economics** | 経済指標カレンダー | イベント単位 |
+| **Twitter/News API** | センチメントデータ | リアルタイム |
+
+***
+
+## 4. 詳細モジュール設計
+
+### 4.1 データ取得・ストレージ層
+
+#### 4.1.1 Data Ingestion Service
+**責務**: 外部APIから為替レート・経済指標・ニュースを定期取得し、生データをPostgreSQLに保存。[1][2]
+
+**コンポーネント構成**:
+```python
+forex_ingestion/
+├── connectors/
+│   ├── oanda_connector.py      # OANDA APIクライアント
+│   ├── alphavantage_connector.py
+│   ├── yahoo_connector.py
+│   └── news_connector.py
+├── scheduler.py                 # Airflow DAG定義
+├── models.py                    # SQLAlchemy ORMモデル
+└── config.yaml                  # API KEY、エンドポイント設定
+```
+
+**データ取得フロー**:
+1. Airflow DAGがcronスケジュール（例: 1分毎）で起動
+2. 各Connectorが並列でAPIリクエスト（rate limit考慮）
+3. 生データをBronze層（PostgreSQL `raw_forex_data`テーブル）へINSERT
+4. 成功/失敗をログ記録（Airflow XCom + Prometheus counter）
+
+**データスキーマ** (PostgreSQL):
+```sql
+CREATE TABLE raw_forex_data (
+    id SERIAL PRIMARY KEY,
+    currency_pair VARCHAR(10) NOT NULL,  -- 'AUDJPY'
+    timestamp TIMESTAMPTZ NOT NULL,
+    open NUMERIC(10,5),
+    high NUMERIC(10,5),
+    low NUMERIC(10,5),
+    close NUMERIC(10,5),
+    volume BIGINT,
+    bid NUMERIC(10,5),
+    ask NUMERIC(10,5),
+    source VARCHAR(50),              -- 'oanda', 'alphavantage'
+    ingested_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX idx_pair_timestamp ON raw_forex_data(currency_pair, timestamp DESC);
+```
+
+#### 4.1.2 Feature Store設計
+**オフラインストア** (PostgreSQL): 履歴特徴量を時系列テーブルで管理（トレーニング用）[5][6][11]
+```sql
+CREATE TABLE feature_store_offline (
+    currency_pair VARCHAR(10),
+    timestamp TIMESTAMPTZ,
+    feature_name VARCHAR(100),
+    feature_value NUMERIC,
+    PRIMARY KEY (currency_pair, timestamp, feature_name)
+);
+```
+
+**オンラインストア** (Redis): 低レイテンシの予測用に最新特徴量をキャッシュ（<10ms アクセス）[6][5]
+```
+Key: "features:{currency_pair}:{timestamp}"
+Value: JSON {"rsi_14": 45.3, "ema_50": 105.2, ...}
+TTL: 1時間
+```
+
+***
+
+### 4.2 特徴量エンジニアリング層
+
+#### 4.2.1 Technical Indicator Pipeline
+**責務**: OHLCV データから200+ のテクニカル指標を計算。[12][13]
+
+**使用ライブラリ**: `ta-lib`, `pandas-ta`
+
+**特徴量カテゴリ**:
+- **トレンド系**: SMA/EMA (5,10,20,50,200), MACD, ADX, Parabolic SAR
+- **オシレーター**: RSI, Stochastic, CCI, Williams %R
+- **ボラティリティ**: ATR, Bollinger Bands, Keltner Channel
+- **出来高**: OBV, VWAP, Volume Rate of Change
+- **パターン**: Candlestick patterns (Doji, Hammer, Engulfing...)
+
+**処理フロー**:
+```python
+# Airflow DAG: `technical_feature_pipeline`
+def compute_technical_features(currency_pair, start_time, end_time):
+    # 1. PostgreSQLから生データ取得
+    df = fetch_ohlcv_data(currency_pair, start_time, end_time)
+    
+    # 2. 各種テクニカル計算
+    df['rsi_14'] = ta.momentum.RSIIndicator(df['close'], window=14).rsi()
+    df['macd'] = ta.trend.MACD(df['close']).macd()
+    # ... 他200指標
+    
+    # 3. オフラインストアへ保存
+    save_to_feature_store_offline(df)
+    
+    # 4. 最新行のみオンラインストアへ
+    save_to_feature_store_online(df.iloc[-1])
+```
+
+#### 4.2.2 Macro Economic Feature Pipeline
+**責務**: 経済指標・金利・インフレ率をAPI取得しFeature Store化。[14][15]
+
+**データソース**:
+- Trading Economics API (CPI, GDP, PMI, Unemployment)
+- 中央銀行API (RBA, BOJ, Fed の政策金利)
+- Bloomberg/FXStreet の経済カレンダー
+
+**特徴量設計**:
+```python
+macro_features = {
+    'rba_rate': 4.35,              # RBA政策金利
+    'boj_rate': 0.50,              # 日銀政策金利
+    'rate_diff': 3.85,             # 金利差 (RBA - BOJ)
+    'au_cpi_yoy': 3.5,             # 豪州CPI前年比
+    'jp_cpi_yoy': 2.8,             # 日本CPI前年比
+    'au_gdp_qoq': 0.6,             # 豪州GDP前期比
+    'surprise_index': 0.12,        # サプライズ指数（実績-予想）
+    'economic_event_flag': 1,      # 重要イベント24時間以内フラグ
+}
+```
+
+#### 4.2.3 Sentiment Analysis Pipeline
+**責務**: ニュース・Twitter から通貨ペアのセンチメントスコアを算出。[16][15][14]
+
+**手法**:
+1. Twitter/News APIで "AUDJPY", "豪ドル円" などのキーワード検索（1時間毎）
+2. FinBERT/BERT-Japanese などのファインチューニングモデルで感情スコア算出（-1～+1）
+3. 過去24時間の平均・分散を特徴量化
+
+```python
+sentiment_features = {
+    'news_sentiment_mean_24h': 0.23,
+    'news_sentiment_std_24h': 0.15,
+    'twitter_sentiment_mean_24h': -0.05,
+    'news_volume_24h': 120,          # ニュース記事数
+}
+```
+
+***
+
+### 4.3 モデル学習・管理層
+
+#### 4.3.1 Training Pipeline (Airflow DAG)
+**スケジュール**: 日次（深夜3時JST）+ 手動トリガー
+
+**処理ステップ**:
+```python
+# DAG: `lightgbm_training_pipeline`
+@dag(schedule_interval='0 3 * * *')
+def train_forex_model():
+    # Task 1: データ準備
+    prepare_task = prepare_training_data(
+        currency_pair='AUDJPY',
+        lookback_days=730,          # 2年分
+        target='return_1h',         # 1時間先のリターン
+    )
+    
+    # Task 2: 特徴量選択
+    feature_selection_task = select_features(
+        method='mutual_info',
+        top_k=150,
+    )
+    
+    # Task 3: ハイパーパラメータチューニング
+    tuning_task = hyperparameter_tuning(
+        method='optuna',
+        n_trials=100,
+        cv_folds=5,
+    )
+    
+    # Task 4: モデルトレーニング
+    train_task = train_lightgbm_model(
+        params=tuning_task.output,
+        validation_split='time_series',  # Walk-forward validation
+    )
+    
+    # Task 5: モデル評価
+    eval_task = evaluate_model(
+        metrics=['rmse', 'mae', 'direction_accuracy', 'sharpe_ratio']
+    )
+    
+    # Task 6: MLflowへ登録
+    register_task = register_to_mlflow(
+        model=train_task.output,
+        metrics=eval_task.output,
+        stage='Staging',            # Production移行前
+    )
+    
+    # 依存関係
+    prepare_task >> feature_selection_task >> tuning_task >> train_task >> eval_task >> register_task
+```
+
+#### 4.3.2 Model Registry (MLflow)
+**機能**: モデルバージョン管理、ステージ管理（Staging/Production）、モデル比較。[7][8]
+
+**ディレクトリ構造** (MinIO):
+```
+mlflow-artifacts/
+├── models/
+│   └── lightgbm_audjpy/
+│       ├── version_1/
+│       │   ├── model.pkl
+│       │   ├── feature_names.json
+│       │   └── metrics.json
+│       ├── version_2/
+│       └── ...
+└── experiments/
+    └── exp_20260112/
+        └── run_abc123/
+            ├── artifacts/
+            └── params.json
+```
+
+**モデルメタデータ**:
+```json
+{
+  "model_name": "lightgbm_audjpy_1h",
+  "version": 5,
+  "stage": "Production",
+  "created_at": "2026-01-10T03:45:00Z",
+  "metrics": {
+    "rmse": 0.0023,
+    "direction_accuracy": 0.58,
+    "sharpe_ratio": 1.2
+  },
+  "hyperparams": {
+    "num_leaves": 31,
+    "learning_rate": 0.05,
+    "n_estimators": 500,
+    "feature_fraction": 0.8
+  },
+  "feature_importance_top10": [...]
+}
+```
+
+#### 4.3.3 A/B Testing Framework
+**目的**: 新モデル（Challenger）と現行モデル（Champion）を本番で並行評価。[17]
+
+**実装方式**:
+1. FastAPI予測エンドポイントに `ab_test_group` パラメータ追加
+2. トラフィックの20%をChallenger、80%をChampionへルーティング
+3. 1週間の予測精度を比較（RMSE、方向的中率）
+4. Challengerが統計的に優位なら `Production` ステージへ昇格
+
+***
+
+### 4.4 予測エンジン層
+
+#### 4.4.1 Real-time Prediction Service
+**責務**: WebSocket/REST経由でリアルタイム予測を提供（レイテンシ<100ms）。[17][1]
+
+**API設計** (FastAPI):
+```python
+from fastapi import FastAPI, WebSocket
+import lightgbm as lgb
+import redis
+
+app = FastAPI()
+model = lgb.Booster(model_file='models/prod_model.txt')
+redis_client = redis.Redis(host='redis', decode_responses=True)
+
+@app.post("/predict")
+async def predict_forex(request: PredictRequest):
+    """
+    Request: {"currency_pair": "AUDJPY", "horizon": "1h"}
+    Response: {"prediction": 105.45, "confidence": 0.82, "timestamp": "..."}
+    """
+    # 1. オンラインFeature Storeから最新特徴量取得
+    features = redis_client.json().get(f"features:{request.currency_pair}:latest")
+    
+    # 2. LightGBM推論
+    X = prepare_feature_vector(features)
+    prediction = model.predict(X)[0]
+    
+    # 3. 信頼度計算（予測分布の標準偏差から算出）
+    confidence = calculate_confidence(model, X)
+    
+    return {
+        "prediction": float(prediction),
+        "confidence": float(confidence),
+        "timestamp": datetime.utcnow().isoformat()
+    }
+
+@app.websocket("/ws/predictions/{currency_pair}")
+async def websocket_predictions(websocket: WebSocket, currency_pair: str):
+    """リアルタイム予測ストリーム配信"""
+    await websocket.accept()
+    while True:
+        # 1秒毎に最新予測をpush
+        prediction = await get_latest_prediction(currency_pair)
+        await websocket.send_json(prediction)
+        await asyncio.sleep(1)
+```
+
+#### 4.4.2 Batch Prediction Service
+**責務**: 複数通貨ペア・複数時間軸の予測を一括実行（深夜バッチ）。
+
+**処理フロー**:
+```python
+# Airflow DAG: `batch_prediction_pipeline`
+def batch_predict():
+    pairs = ['AUDJPY', 'USDJPY', 'EURJPY', 'EURUSD']
+    horizons = ['1h', '4h', '1d']
+    
+    for pair in pairs:
+        for horizon in horizons:
+            # 特徴量準備
+            features = load_features_from_offline_store(pair)
+            
+            # モデルロード
+            model = mlflow.lightgbm.load_model(f"models:/lightgbm_{pair}_{horizon}/Production")
+            
+            # 予測実行
+            predictions = model.predict(features)
+            
+            # 結果保存（PostgreSQL + Redis）
+            save_predictions(pair, horizon, predictions)
+```
+
+***
+
+### 4.5 API・UI層
+
+#### 4.5.1 FastAPI REST API仕様
+
+**エンドポイント一覧**:
+| Method | Path | 説明 |
+|---|---|---|
+| GET | `/health` | ヘルスチェック |
+| POST | `/predict` | 単一予測リクエスト |
+| GET | `/predictions/{pair}/{horizon}` | 最新予測取得 |
+| GET | `/model/info` | 現行モデル情報 |
+| POST | `/model/retrain` | 手動再学習トリガー（認証必要） |
+| GET | `/features/{pair}` | 最新特徴量表示（デバッグ用） |
+
+**認証**: JWT Bearer Token（Admin操作のみ）
+
+#### 4.5.2 Streamlit Dashboard
+**画面構成**:
+1. **リアルタイム予測モニター**: WebSocket接続で1秒毎更新
+2. **テクニカルチャート**: Plotlyでローソク足 + 予測線表示
+3. **モデルパフォーマンス**: 過去24時間の予測精度グラフ
+4. **Feature Importance**: SHAP値による解釈可能性表示
+5. **経済カレンダー**: 今後24時間の重要イベント一覧
+
+***
+
+## 5. データフロー詳細
+
+### 5.1 リアルタイム予測フロー
+```
+1. OANDA API → Data Ingestion Service (1秒毎)
+   ↓
+2. PostgreSQL `raw_forex_data` へINSERT
+   ↓
+3. Technical Indicator Pipeline（5秒毎トリガー）
+   ↓ 最新200特徴量計算
+4. Redis Feature Store へPUBLISH
+   ↓
+5. Prediction Service がSUBSCRIBE
+   ↓ LightGBM推論
+6. WebSocket経由でDashboardへPUSH
+```
+
+### 5.2 学習データ準備フロー（Point-in-Time Join）
+**重要**: データリークを防ぐため、時点整合性を保証。[5][6]
+
+```python
+def prepare_training_data(currency_pair, target_horizon='1h'):
+    # 1. ラベル作成（1時間後のリターン）
+    labels = """
+        SELECT timestamp, close,
+               LEAD(close, 60) OVER (ORDER BY timestamp) as close_1h_later,
+               (LEAD(close, 60) OVER (ORDER BY timestamp) / close - 1) as return_1h
+        FROM raw_forex_data
+        WHERE currency_pair = %s
+    """
+    
+    # 2. 特徴量取得（Point-in-Timeで過去データのみ）
+    features = """
+        SELECT f.timestamp, f.feature_name, f.feature_value
+        FROM feature_store_offline f
+        WHERE f.currency_pair = %s
+          AND f.timestamp <= labels.timestamp  -- 未来データ禁止
+    """
+    
+    # 3. Pivot & Join
+    df = pivot_features(features).join(labels, on='timestamp')
+    return df
+```
+
+***
+
+## 6. デプロイメント戦略
+
+### 6.1 Docker Compose構成（開発・小規模環境）
+
+```yaml
+version: '3.8'
+services:
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    environment:
+      POSTGRES_DB: forex_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    
+  airflow:
+    image: apache/airflow:2.8-python3.11
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://user:pass@postgres/airflow
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./plugins:/opt/airflow/plugins
+    
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.9.2
+    command: mlflow server --backend-store-uri postgresql://user:pass@postgres/mlflow --default-artifact-root s3://mlflow --host 0.0.0.0
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+    
+  prediction-service:
+    build: ./services/prediction
+    environment:
+      REDIS_HOST: redis
+      POSTGRES_HOST: postgres
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    ports:
+      - "8000:8000"
+    
+  dashboard:
+    build: ./services/dashboard
+    environment:
+      API_URL: http://prediction-service:8000
+    ports:
+      - "8501:8501"
+    
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+
+volumes:
+  postgres_data:
+```
+
+### 6.2 CI/CD パイプライン（GitHub Actions例）
+
+```yaml
+name: Deploy Forex Prediction System
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Run Unit Tests
+        run: pytest tests/ --cov=src
+      
+      - name: Run Integration Tests
+        run: docker-compose -f docker-compose.test.yml up --abort-on-container-exit
+  
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build Docker Images
+        run: |
+          docker build -t forex-prediction:${{ github.sha }} ./services/prediction
+          docker tag forex-prediction:${{ github.sha }} forex-prediction:latest
+      
+      - name: Push to Registry
+        run: docker push forex-prediction:latest
+  
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to Production
+        run: |
+          ssh user@production-server "
+            cd /opt/forex-system &&
+            docker-compose pull &&
+            docker-compose up -d --no-deps prediction-service
+          "
+      
+      - name: Run Smoke Tests
+        run: curl -f http://production-server:8000/health || exit 1
+```
+
+***
+
+## 7. モニタリング・運用
+
+### 7.1 監視指標（Prometheus Metrics）
+
+**システムレベル**:
+- `http_requests_total{endpoint="/predict"}`: API リクエスト数
+- `prediction_latency_seconds`: 予測レイテンシ（P50/P95/P99）
+- `model_load_failures_total`: モデルロード失敗回数
+- `data_ingestion_lag_seconds`: データ取得遅延
+
+**MLレベル**:
+- `prediction_rmse`: 実際のレートとの誤差（1時間後に計算）
+- `direction_accuracy`: 方向的中率（上昇/下降の正答率）
+- `feature_missing_rate`: 欠損特徴量の割合
+- `model_drift_score`: モデルドリフト検出スコア
+
+### 7.2 アラート設定（Grafana）
+
+```yaml
+alerts:
+  - name: 予測精度劣化
+    condition: prediction_rmse > 0.005 for 1h
+    action: Slack通知 + 自動再学習トリガー
+  
+  - name: データ取得停止
+    condition: data_ingestion_lag_seconds > 300
+    action: PagerDuty通知
+  
+  - name: API高レイテンシ
+    condition: prediction_latency_seconds{quantile="0.95"} > 0.5
+    action: スケールアウト + Slack通知
+```
+
+### 7.3 ログ管理（ELK Stack）
+
+**ログ種別**:
+1. **アプリケーションログ**: 各サービスのJSON構造化ログ
+2. **予測ログ**: 全予測リクエスト・レスポンスを記録（監査用）
+3. **モデルログ**: モデル切替・再学習の履歴
+
+**保存期間**: 30日（ホット） + 1年（コールド/S3 Glacier）
+
+***
+
+## 8. セキュリティ
+
+### 8.1 認証・認可
+- **API認証**: JWT Bearer Token（Admin操作）
+- **データベース**: 最小権限の原則（読取専用ユーザー分離）
+- **シークレット管理**: AWS Secrets Manager / HashiCorp Vault
+
+### 8.2 データ保護
+- **暗号化**: PostgreSQL TLS接続、Redis AUTH、MinIO SSE
+- **APIキー**: 環境変数経由、Git非管理（`.env` + `.gitignore`）
+- **監査ログ**: 全API呼び出しをログ記録
+
+***
+
+## 9. スケーラビリティ
+
+### 9.1 水平スケーリング戦略
+- **Prediction Service**: Kubernetes HPA（CPU>70%で自動スケール）
+- **Redis**: Redis Cluster（シャーディング）
+- **PostgreSQL**: Read Replica + PgBouncer（接続プーリング）
+- **Airflow**: CeleryExecutor（複数Workerノード）
+
+### 9.2 パフォーマンス最適化
+- **特徴量キャッシュ**: Redis TTL 1時間（計算済み指標再利用）
+- **モデル推論**: LightGBM の `predict()` は GIL解放（マルチスレッド可）
+- **バッチ予測**: 100通貨ペア並列処理（Dask / Ray 検討）
+
+***
+
+## 10. 実装ロードマップ
+
+### Phase 1（1-2ヶ月）: MVP構築
+- [x] データ取得パイプライン（OANDA + Alpha Vantage）
+- [x] テクニカル指標計算（50指標）
+- [x] LightGBM学習パイプライン（1通貨ペア）
+- [x] FastAPI予測エンドポイント
+- [x] 簡易Streamlitダッシュボード
+
+### Phase 2（3-4ヶ月）: 本格運用
+- [ ] マクロ経済・センチメント特徴量追加
+- [ ] MLflowモデル管理統合
+- [ ] A/Bテストフレームワーク
+- [ ] Prometheus/Grafana監視
+- [ ] 複数通貨ペア対応（10ペア）
+
+### Phase 3（5-6ヶ月）: 高度化
+- [ ] アンサンブルモデル（LightGBM + LSTM）
+- [ ] 強化学習ベースのポジションサイジング
+- [ ] オーダーフロー・板情報統合
+- [ ] 自動売買システム連携
+
+***
+
+## 11. 付録: 重要設定ファイル例
+
+### 11.1 Airflow DAG（学習パイプライン）
+
+```python
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from datetime import datetime, timedelta
+
+default_args = {
+    'owner': 'ml-team',
+    'retries': 2,
+    'retry_delay': timedelta(minutes=5),
+}
+
+with DAG(
+    'lightgbm_training_audjpy',
+    default_args=default_args,
+    schedule_interval='0 3 * * *',  # 毎日3時
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+) as dag:
+    
+    prepare = PythonOperator(
+        task_id='prepare_data',
+        python_callable=prepare_training_data,
+        op_kwargs={'currency_pair': 'AUDJPY', 'lookback_days': 730},
+    )
+    
+    train = PythonOperator(
+        task_id='train_model',
+        python_callable=train_lightgbm,
+        op_kwargs={'n_estimators': 500, 'learning_rate': 0.05},
+    )
+    
+    evaluate = PythonOperator(
+        task_id='evaluate',
+        python_callable=evaluate_model,
+    )
+    
+    register = PythonOperator(
+        task_id='register_mlflow',
+        python_callable=register_to_mlflow,
+        op_kwargs={'stage': 'Staging'},
+    )
+    
+    prepare >> train >> evaluate >> register
+```
+
+### 11.2 LightGBMハイパーパラメータ
+
+```python
+lightgbm_params = {
+    'objective': 'regression',
+    'metric': 'rmse',
+    'boosting_type': 'gbdt',
+    'num_leaves': 31,
+    'learning_rate': 0.05,
+    'feature_fraction': 0.8,
+    'bagging_fraction': 0.8,
+    'bagging_freq': 5,
+    'max_depth': -1,
+    'min_child_samples': 20,
+    'reg_alpha': 0.1,
+    'reg_lambda': 0.1,
+    'verbose': -1,
+}
+```
+
+***
+
+**参考文献**:
+- リアルタイムFXデータパイプライン設計[2][1]
+- Feature Store アーキテクチャ[11][6][5]
+- MLflow モデル管理[8][7]
+- LightGBM プロダクション展開[12][17]
+- マイクロサービス・トレーディングシステム[3][4]
+- FX予測のML手法[15][16][14]
+
+[1](https://www.sciencedirect.com/science/article/abs/pii/S0950705125015394)
+[2](https://github.com/Anwaribra/Real-time-Forex-Data-Pipeline)
+[3](https://github.com/saeed349/Microservices-Based-Algorithmic-Trading-System)
+[4](https://chronicle.software/how-microservices-can-improve-performance-now-and-future-proof-your-trading-system-for-cloud-migration/)
+[5](https://www.databricks.com/blog/what-feature-store-complete-guide-ml-feature-engineering)
+[6](https://simorconsulting.com/blog/feature-store-architectures-building-the-foundation-for-enterprise-ml/)
+[7](https://mlflow.org/docs/latest/ml/model-registry/)
+[8](https://mlflow.github.io/mlflow-website/classical-ml/model-registry/)
+[9](https://slashdot.org/software/comparison/Alpha-Vantage-vs-OANDA-Data-Services/)
+[10](https://dev.to/bradi/top-forex-apis-for-live-market-data-and-trading-automation-lfo)
+[11](https://www.hanva.in/blog/implementing-feature-stores-for-low-latency-ai-in-finance)
+[12](https://data-ai.theodo.com/en/technical-blog/master-lightgbm-efficiently-to-make-predictions)
+[13](https://macrofxtrader.com/feature-engineering-in-forex-trading-a-beginners-guide/)
+[14](https://arxiv.org/abs/2410.19241)
+[15](https://www.frontiersin.org/journals/applied-mathematics-and-statistics/articles/10.3389/fams.2025.1654093/full)
+[16](https://www.sciencedirect.com/science/article/pii/S2667305325000444)
+[17](https://fastercapital.com/questions/how-to-save-and-deploy-the-lightgbm-model-in-production.html/2)
+[18](https://docs.dolphindb.com/en/3.00.3/Tutorials/real_time_optimal_price_selection.html)
+[19](https://fenix.tecnico.ulisboa.pt/downloadFile/1689244997259354/Thesis.pdf)
+[20](https://www.nature.com/articles/s41598-025-12516-3)
+[21](https://www.irjmets.com/upload_newfiles/irjmets40900022034/paper_file/irjmets40900022034.pdf)
+[22](https://jfrog.com/blog/what-is-a-feature-store-in-ml-and-do-i-need-one/)
+[23](https://www.dragonflydb.io/blog/feature-store-architecture-and-storage)
