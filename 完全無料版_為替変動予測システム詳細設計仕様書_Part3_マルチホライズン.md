@@ -470,9 +470,15 @@ class MultiHorizonModelManager:
         
         # 強度分類
         abs_pred = np.abs(predictions['prediction'])
+        try:
+            p33 = np.percentile(abs_pred, 33)
+            p66 = np.percentile(abs_pred, 66)
+        except IndexError:
+            p33, p66 = 0.001, 0.002 # データ不足時のデフォルト
+
         predictions['strength'] = pd.cut(
             abs_pred,
-            bins=[0, np.percentile(abs_pred, 33), np.percentile(abs_pred, 66), np.inf],
+            bins=[-1, p33, p66, np.inf],
             labels=['WEAK', 'MODERATE', 'STRONG']
         )
         
